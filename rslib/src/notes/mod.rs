@@ -316,6 +316,18 @@ impl From<anki_proto::notes::Note> for Note {
     }
 }
 
+fn trim_first_field(text: &str) -> &str {
+    let mut text = text.trim();
+    // The editor can serialize spaces at the edges of the field as &nbsp;.
+    while let Some(rest) = text.strip_prefix("&nbsp;") {
+        text = rest.trim_start();
+    }
+    while let Some(rest) = text.strip_suffix("&nbsp;") {
+        text = rest.trim_end();
+    }
+    text
+}
+
 /// Text must be passed to strip_html_preserving_media_filenames() by
 /// caller prior to passing in here.
 pub(crate) fn field_checksum(text: &str) -> u32 {
@@ -382,6 +394,12 @@ impl Collection {
         let ctx = CardGenContext::new(nt.as_ref(), last_deck, self.usn()?);
         let normalize_text = self.get_config_bool(BoolKey::NormalizeNoteText);
         self.canonify_note_tags(note, ctx.usn)?;
+        if let Some(text) = note.fields.first_mut() {
+            let trimmed = trim_first_field(text);
+            if trimmed.len() != text.len() {
+                *text = trimmed.into();
+            }
+        }
         note.prepare_for_update(ctx.notetype, normalize_text)?;
         note.set_modified(ctx.usn);
         self.add_note_only_undoable(note)?;
@@ -609,6 +627,11 @@ impl Collection {
             if cloze_state == NoteFieldsState::FieldNotCloze {
                 NoteFieldsState::FieldNotCloze
             } else if let Some(text) = note.fields.first() {
+                let text = if note.id == NoteId(0) {
+                    trim_first_field(text)
+                } else {
+                    text.as_str()
+                };
                 let field1 = if self.get_config_bool(BoolKey::NormalizeNoteText) {
                     normalize_to_nfc(text)
                 } else {
@@ -952,6 +975,49 @@ mod test {
             NoteFieldsState::NotetypeNotCloze
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn trims_first_field_of_new_notes() -> Result<()> {
+        let mut col = Collection::new();
+        let nt = col.basic_notetype();
+        let mut existing = nt.new_note();
+        existing.set_field(0, "mama")?;
+        col.add_note(&mut existing, DeckId(1))?;
+
+        for text in ["mama ", " mama", " &nbsp;mama&nbsp; "] {
+            let mut candidate = nt.new_note();
+            candidate.set_field(0, text)?;
+            assert_eq!(col.note_fields_check(&candidate)?, NoteFieldsState::Duplicate);
+        }
+
+        let mut note = nt.new_note();
+        note.set_field(0, " &nbsp;New York&nbsp; ")?;
+        note.set_field(1, " translation ")?;
+        col.add_note(&mut note, DeckId(1))?;
+        let stored = col.storage.get_note(note.id)?.unwrap();
+        assert_eq!(stored.fields()[0], "New York");
+        assert_eq!(stored.fields()[1], " translation ");
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_first_field_whitespace_on_existing_notes() -> Result<()> {
+        let mut col = Collection::new();
+        let nt = col.basic_notetype();
+        let mut existing = nt.new_note();
+        existing.set_field(0, "mama")?;
+        col.add_note(&mut existing, DeckId(1))?;
+        existing.set_field(0, "mama ")?;
+        col.update_note(&mut existing)?;
+
+        let stored = col.storage.get_note(existing.id)?.unwrap();
+        assert_eq!(stored.fields()[0], "mama ");
+
+        let mut candidate = nt.new_note();
+        candidate.set_field(0, "mama")?;
+        assert_eq!(col.note_fields_check(&candidate)?, NoteFieldsState::Normal);
         Ok(())
     }
 
